@@ -83,6 +83,37 @@ fn main() {
         println!("cargo:rerun-if-changed={}", root.join(p).display());
     }
 
+    // Prebuilt install prefix: link an already-installed tree and skip the source
+    // build entirely. The prefix must be a TRANSCRIBE_INSTALL=ON layout (the
+    // `lib/transcribe-link.json` manifest + `include/`) — i.e. exactly what a
+    // source build here would have produced.
+    //
+    // This exists for consumers that compile the C++ ONCE and the Rust bindings
+    // many times: a Docker base image, a CI cache, a distro package. The link line
+    // is still reconstructed from NOTHING but the installed manifest, so a
+    // prebuilt tree links identically to a source build — the only thing skipped
+    // is the cmake run, and with it the requirement that cmake and a C++ toolchain
+    // exist on the machine building the Rust crate at all.
+    //
+    // The feature flags do NOT configure anything in this mode: whoever built the
+    // prefix chose its backends. The abihash check below is what keeps that honest
+    // — a prefix built from a different version fails here rather than at runtime.
+    println!("cargo:rerun-if-env-changed=TRANSCRIBE_PREBUILT_PREFIX");
+    if let Some(prefix) = env::var_os("TRANSCRIBE_PREBUILT_PREFIX") {
+        let prefix = PathBuf::from(prefix);
+        check_prebuilt_abi(&root, &prefix);
+        let manifest = find_manifest(&prefix).unwrap_or_else(|| {
+            panic!(
+                "TRANSCRIBE_PREBUILT_PREFIX={} contains no lib/transcribe-link.json — \
+                 point it at an install prefix produced with -DTRANSCRIBE_INSTALL=ON",
+                prefix.display()
+            )
+        });
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        emit_link_lines(&prefix, &manifest);
+        return;
+    }
+
     // `dynamic-backends` (loadable backend modules) requires a shared library,
     // so it implies `shared`. The Cargo manifest already encodes that implication
     // (`dynamic-backends = ["shared"]`), but treat it as load-bearing here too.
@@ -333,6 +364,33 @@ fn warn_fallback<T, E: std::fmt::Display>(
             None
         }
     }
+}
+
+/// A prebuilt prefix is only linkable by THIS crate's committed FFI bindings if
+/// its C ABI matches theirs. Both the source tree and the installed prefix carry
+/// `include/transcribe.abihash` (installed by cmake/transcribe-install.cmake), and
+/// the committed bindings are pinned to it — so comparing the two turns a version
+/// skew (a base image built from a different tag than the crate) into a build
+/// error here, instead of a missing-symbol link failure or a UB crash at runtime.
+fn check_prebuilt_abi(root: &Path, prefix: &Path) {
+    let ours_path = root.join("include").join("transcribe.abihash");
+    let theirs_path = prefix.join("include").join("transcribe.abihash");
+    println!("cargo:rerun-if-changed={}", theirs_path.display());
+
+    let read = |p: &Path| -> String {
+        std::fs::read_to_string(p)
+            .unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
+            .trim()
+            .to_string()
+    };
+    let (ours, theirs) = (read(&ours_path), read(&theirs_path));
+    assert!(
+        ours == theirs,
+        "transcribe.cpp ABI mismatch: this crate's bindings are pinned to {ours}, but \
+         TRANSCRIBE_PREBUILT_PREFIX={} was built from {theirs}. Rebuild the prefix from \
+         the matching transcribe.cpp version (or drop the env var to build from source).",
+        prefix.display()
+    );
 }
 
 /// GNUInstallDirs picks `lib` or `lib64`; find the manifest under either.
